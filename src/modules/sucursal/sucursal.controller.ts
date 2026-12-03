@@ -3,6 +3,7 @@ import {
   ApiBody,
   ApiOperation,
   ApiParam,
+  ApiPropertyOptional,
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
@@ -12,6 +13,14 @@ import { PaginationQueryDto } from '../../common/dto/pagination-query.dto';
 import { getSucursalScopeId } from '../../common/http/sucursal-scope.util';
 import { Sucursal } from '../entities/sucursal.entity';
 import { SucursalService } from './sucursal.service';
+import { IsIn, IsOptional } from 'class-validator';
+
+class SucursalListQueryDto extends PaginationQueryDto {
+  @ApiPropertyOptional({ enum: ['true', 'false'], default: 'false' })
+  @IsOptional()
+  @IsIn(['true', 'false'])
+  includeDeleted?: string;
+}
 
 const { CreateDto: CreateSucursalDto, UpdateDto: UpdateSucursalDto } =
   buildCrudRequestDtos(Sucursal);
@@ -25,12 +34,13 @@ export class SucursalController extends CrudController<Sucursal> {
 
   @Get()
   @ApiOperation({ summary: 'Listar sucursales con paginacion y alcance por sucursal' })
-  findAll(@Query() query: PaginationQueryDto, @Req() req?: any) {
+  findAll(@Query() query: SucursalListQueryDto, @Req() req?: any) {
     return this.service.findAllScoped(
       query.page,
       query.limit,
       query.search,
       getSucursalScopeId(req),
+      query.includeDeleted === 'true' ? { authorization: req?.headers?.authorization } : undefined,
     );
   }
 
