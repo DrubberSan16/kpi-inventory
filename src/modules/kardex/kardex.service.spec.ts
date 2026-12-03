@@ -1199,12 +1199,12 @@ describe('KardexService inventory import locations', () => {
 });
 
 type InitialStockResolver = {
-  getInitialStockByProduct(
+  getOpeningBalancesByWarehouse(
     productIds: string[],
     fromDate: Date,
     sucursalId?: string | null,
     warehouseId?: string | null,
-  ): Promise<Map<string, number>>;
+  ): Promise<Map<string, Map<string, { stock_inicial: number; es_chatarra: boolean }>>>;
 };
 
 /**
@@ -1231,16 +1231,18 @@ const stubQueryBuilder = (rows: Record<string, unknown>[]) => {
 
 describe('KardexService stock inicial del rango', () => {
   const PRODUCT = 'producto-perno';
+  const WAREHOUSE = 'bodega-operativa';
+  const SCRAP = 'bodega-chatarra';
 
   const buildResolver = (
     stockRows: Record<string, unknown>[],
     movementRows: Record<string, unknown>[],
   ) => {
     const kardexRepo = {
-      createQueryBuilder: jest.fn(() => stubQueryBuilder(movementRows)),
+      createQueryBuilder: jest.fn(() => stubQueryBuilder(movementRows.map(row => ({ bodega_id: WAREHOUSE, ...row })))),
     } as unknown as Repository<Kardex>;
     const stockRepo = {
-      createQueryBuilder: jest.fn(() => stubQueryBuilder(stockRows)),
+      createQueryBuilder: jest.fn(() => stubQueryBuilder(stockRows.map(row => ({ bodega_id: WAREHOUSE, ...row })))),
     } as unknown as Repository<StockBodega>;
 
     const service = new KardexService(
@@ -1269,12 +1271,12 @@ describe('KardexService stock inicial del rango', () => {
       [{ producto_id: PRODUCT, entradas: '0', salidas: '1' }],
     );
 
-    const result = await resolver.getInitialStockByProduct(
+    const result = await resolver.getOpeningBalancesByWarehouse(
       [PRODUCT],
       new Date('2026-09-01T00:00:00'),
     );
 
-    expect(result.get(PRODUCT)).toBe(6);
+    expect(result.get(PRODUCT)?.get(WAREHOUSE)?.stock_inicial).toBe(6);
   });
 
   it('deshace tambien los ingresos posteriores al corte', async () => {
@@ -1283,12 +1285,12 @@ describe('KardexService stock inicial del rango', () => {
       [{ producto_id: PRODUCT, entradas: '15', salidas: '3' }],
     );
 
-    const result = await resolver.getInitialStockByProduct(
+    const result = await resolver.getOpeningBalancesByWarehouse(
       [PRODUCT],
       new Date('2026-09-01T00:00:00'),
     );
 
-    expect(result.get(PRODUCT)).toBe(8);
+    expect(result.get(PRODUCT)?.get(WAREHOUSE)?.stock_inicial).toBe(8);
   });
 
   it('nunca devuelve una existencia negativa', async () => {
@@ -1297,12 +1299,12 @@ describe('KardexService stock inicial del rango', () => {
       [{ producto_id: PRODUCT, entradas: '10', salidas: '0' }],
     );
 
-    const result = await resolver.getInitialStockByProduct(
+    const result = await resolver.getOpeningBalancesByWarehouse(
       [PRODUCT],
       new Date('2026-09-01T00:00:00'),
     );
 
-    expect(result.get(PRODUCT)).toBe(0);
+    expect(result.get(PRODUCT)?.get(WAREHOUSE)?.stock_inicial).toBe(0);
   });
 
   it('resuelve el material que ya no tiene fila de stock en la bodega', async () => {
@@ -1311,20 +1313,36 @@ describe('KardexService stock inicial del rango', () => {
       [{ producto_id: PRODUCT, entradas: '0', salidas: '4' }],
     );
 
-    const result = await resolver.getInitialStockByProduct(
+    const result = await resolver.getOpeningBalancesByWarehouse(
       [PRODUCT],
       new Date('2026-09-01T00:00:00'),
     );
 
-    expect(result.get(PRODUCT)).toBe(4);
+    expect(result.get(PRODUCT)?.get(WAREHOUSE)?.stock_inicial).toBe(4);
   });
 
   it('no consulta nada cuando no hay materiales', async () => {
     const resolver = buildResolver([], []);
-    const result = await resolver.getInitialStockByProduct(
+    const result = await resolver.getOpeningBalancesByWarehouse(
       [],
       new Date('2026-09-01T00:00:00'),
     );
     expect(result.size).toBe(0);
+  });
+
+  it('reconstruye por separado el saldo operativo y el de chatarra sin movimientos', async () => {
+    const resolver = buildResolver([
+      { producto_id: PRODUCT, bodega_id: WAREHOUSE, stock_actual: '10', bodega_es_chatarra: false },
+      { producto_id: PRODUCT, bodega_id: SCRAP, stock_actual: '5', bodega_es_chatarra: true },
+    ], [{ producto_id: PRODUCT, bodega_id: WAREHOUSE, salidas: '35' }]);
+
+    const result = await resolver.getOpeningBalancesByWarehouse(
+      [PRODUCT],
+      new Date('2026-11-04T00:00:00'),
+      'sucursal',
+    );
+
+    expect(result.get(PRODUCT)?.get(WAREHOUSE)).toMatchObject({ stock_inicial: 45, es_chatarra: false });
+    expect(result.get(PRODUCT)?.get(SCRAP)).toMatchObject({ stock_inicial: 5, es_chatarra: true });
   });
 });
