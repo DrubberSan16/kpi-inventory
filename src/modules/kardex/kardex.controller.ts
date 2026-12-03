@@ -95,6 +95,24 @@ export class KardexController extends CrudController<Kardex> {
     };
   }
 
+  @Get('rotacion-inventario')
+  @ApiOperation({ summary: 'Indicadores de rotación de materiales por bodega' })
+  @ApiQuery({ name: 'desde', required: false, type: String, example: '2026-11-01' })
+  @ApiQuery({ name: 'hasta', required: false, type: String, example: '2026-11-30' })
+  @ApiQuery({ name: 'detalle', required: false, type: Boolean })
+  async getInventoryRotation(
+    @Req() req: any,
+    @Query('desde') desde?: string,
+    @Query('hasta') hasta?: string,
+    @Query('detalle') detalle?: string,
+  ) {
+    return {
+      data: await this.service.getInventoryRotation(
+        desde, hasta, getSucursalScopeId(req), detalle === 'true',
+      ),
+    };
+  }
+
   @Get('resumen-material')
   @ApiOperation({
     summary: 'Obtener resumen de kardex agrupado por material y rango de fechas',

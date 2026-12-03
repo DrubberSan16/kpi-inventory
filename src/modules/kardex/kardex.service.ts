@@ -43,6 +43,7 @@ import { OrdenCompra } from '../entities/orden-compra.entity';
 import { TransferenciaBodega } from '../entities/transferencia-bodega.entity';
 import { TransferenciaBodegaDet } from '../entities/transferencia-bodega-det.entity';
 import { getPendingTransferStock } from '../../common/utils/transfer-pending-stock.util';
+import { HIGH_ROTATION, inventoryRotationSql, MEDIUM_ROTATION } from './inventory-rotation';
 
 type MovementType = 'INGRESO' | 'SALIDA';
 
@@ -2126,6 +2127,43 @@ export class KardexService
           });
       }),
     );
+  }
+
+  async getInventoryRotation(
+    desde: string | undefined,
+    hasta: string | undefined,
+    sucursalId: string | null,
+    withRows: boolean,
+  ) {
+    const { from, to } = this.resolveSummaryRange(desde, hasta);
+    const start = this.formatDateOnly(from);
+    const end = this.formatDateOnly(to);
+    if ((desde && desde !== start) || (hasta && hasta !== end)) {
+      throw new BadRequestException('Las fechas deben tener el formato AAAA-MM-DD.');
+    }
+
+    const kardex = this.repository.createQueryBuilder('kardex')
+      .select([
+        'kardex.id AS id',
+        'kardex.producto_id AS producto_id',
+        'kardex.bodega_id AS bodega_id',
+        'kardex.movimiento_id AS movimiento_id',
+        'kardex.fecha AS fecha',
+        'kardex.entrada_cantidad AS entrada_cantidad',
+        'kardex.salida_cantidad AS salida_cantidad',
+      ]);
+    this.applyKardexRecordVisibility(kardex);
+    const [snapshot] = await this.dataSource.query(
+      inventoryRotationSql(kardex.getQuery(), withRows),
+      [start, end, sucursalId, HIGH_ROTATION, MEDIUM_ROTATION],
+    );
+    return {
+      ...snapshot,
+      desde: start,
+      hasta: end,
+      umbral_alta: HIGH_ROTATION,
+      umbral_media: MEDIUM_ROTATION,
+    };
   }
 
   private resolveSummaryRange(desde?: string | null, hasta?: string | null) {
