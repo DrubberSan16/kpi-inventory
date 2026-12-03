@@ -46,6 +46,16 @@ import { getPendingTransferStock } from '../../common/utils/transfer-pending-sto
 
 type MovementType = 'INGRESO' | 'SALIDA';
 
+type KardexWarehouseBalance = {
+  bodega_id: string;
+  bodega: string;
+  es_chatarra: boolean;
+  stock_inicial: number;
+  entradas: number;
+  salidas: number;
+  stock_final: number;
+};
+
 /** De donde nace un documento de bodega. Ver `normalizeMovementOrigin`. */
 type MovementOrigin =
   | 'MANUAL'
@@ -729,19 +739,36 @@ export class KardexService
         rows.map((row) => this.toText(row.producto_id)).filter(Boolean),
       ),
     ];
-    const initialStockByProduct = await this.getInitialStockByProduct(
-      productIds,
-      range.from,
-      sucursalId,
-      warehouseId,
-    );
+    const [balancesByProduct, periodRows] = await Promise.all([
+      this.getOpeningBalancesByWarehouse(productIds, range.from, sucursalId, warehouseId),
+      baseQb.clone()
+        .andWhere('kardex.producto_id IN (:...balanceProductIds)', { balanceProductIds: productIds })
+        .select([
+          'kardex.producto_id AS producto_id',
+          'kardex.bodega_id AS bodega_id',
+          'bodega.codigo AS bodega_codigo',
+          'bodega.nombre AS bodega_nombre',
+          'bodega.es_chatarra AS bodega_es_chatarra',
+          'COALESCE(SUM(CASE WHEN kardex.is_deleted = false THEN kardex.entrada_cantidad ELSE 0 END), 0) AS entradas',
+          'COALESCE(SUM(CASE WHEN kardex.is_deleted = false THEN kardex.salida_cantidad ELSE 0 END), 0) AS salidas',
+        ])
+        .groupBy('kardex.producto_id, kardex.bodega_id, bodega.codigo, bodega.nombre, bodega.es_chatarra')
+        .getRawMany<Record<string, unknown>>(),
+    ]);
+    for (const row of periodRows) {
+      const balance = this.getWarehouseBalance(balancesByProduct, row);
+      balance.entradas = this.toNumber(row.entradas, 0);
+      balance.salidas = this.toNumber(row.salidas, 0);
+      balance.stock_final = Math.max(balance.stock_inicial + balance.entradas - balance.salidas, 0);
+    }
 
     const groups = rows
       .map((row) => {
         const productoId = this.toText(row.producto_id);
         const entradas = this.toNumber(row.entradas, 0);
         const salidas = this.toNumber(row.salidas, 0);
-        const stockInicial = initialStockByProduct.get(productoId) ?? 0;
+        const saldosPorBodega = [...(balancesByProduct.get(productoId)?.values() ?? [])];
+        const stockInicial = saldosPorBodega.reduce((total, bodega) => total + bodega.stock_inicial, 0);
         const movimientosCount = this.toNumber(row.movimientos_count, 0);
         const costeo = valuation.byProduct.get(productoId);
 
@@ -763,7 +790,8 @@ export class KardexService
           salidas,
           // El saldo del rango no puede quedar bajo cero: el stock inicial
           // ya sale del stock real de la bodega, no de un contador en cero.
-          stock_final: Math.max(stockInicial + entradas - salidas, 0),
+          stock_final: saldosPorBodega.reduce((total, bodega) => total + bodega.stock_final, 0),
+          saldos_por_bodega: saldosPorBodega,
           costo_unitario: costeo?.costoUnitario ?? 0,
           costo_entradas: costeo?.costoEntradas ?? 0,
           costo_salidas: costeo?.costoSalidas ?? 0,
@@ -902,6 +930,7 @@ export class KardexService
         'kardex.fecha AS fecha',
         'kardex.created_at AS created_at',
         'kardex.producto_id AS producto_id',
+        'kardex.bodega_id AS bodega_id',
         'kardex.entrada_cantidad AS entrada_cantidad',
         'kardex.salida_cantidad AS salida_cantidad',
         'kardex.saldo_cantidad AS saldo_cantidad',
@@ -921,6 +950,7 @@ export class KardexService
         'unidad.nombre AS unidad_nombre',
         'bodega.codigo AS bodega_codigo',
         'bodega.nombre AS bodega_nombre',
+        'bodega.es_chatarra AS bodega_es_chatarra',
         'movimiento.id AS movimiento_id',
         'movimiento.numero_documento AS movimiento_numero_documento',
         'movimiento.referencia AS movimiento_referencia',
@@ -976,7 +1006,7 @@ export class KardexService
       };
     }
 
-    const initialStockByProduct = await this.getInitialStockByProduct(
+    const balancesByProduct = await this.getOpeningBalancesByWarehouse(
       [normalizedProductId],
       range.from,
       sucursalId,
@@ -985,7 +1015,6 @@ export class KardexService
     let totalEntradas = 0;
     let totalSalidas = 0;
     const firstRow = rows[0];
-    const stockInicial = initialStockByProduct.get(normalizedProductId) ?? 0;
     const movements = rows.map((row) => {
       const entrada = this.toNumber(row.entrada_cantidad, 0);
       const salida = this.toNumber(row.salida_cantidad, 0);
@@ -996,10 +1025,16 @@ export class KardexService
         ) ||
         isAnnulledState(row.movimiento_estado) ||
         isAnnulledState(row.transferencia_estado);
+      const warehouseBalance = this.getWarehouseBalance(balancesByProduct, row);
+      const stockInicialBodega = warehouseBalance.stock_inicial + warehouseBalance.entradas - warehouseBalance.salidas;
       if (!annulled) {
         totalEntradas += entrada;
         totalSalidas += salida;
+        warehouseBalance.entradas += entrada;
+        warehouseBalance.salidas += salida;
       }
+      const stockFinalBodega = annulled ? stockInicialBodega : stockInicialBodega + entrada - salida;
+      warehouseBalance.stock_final = Math.max(stockFinalBodega, 0);
 
       const movementUpdatedAt = new Date(
         this.toText(row.movimiento_updated_at),
@@ -1064,6 +1099,10 @@ export class KardexService
           bodegaLabel ||
           'Movimiento de inventario',
         bodega: bodegaLabel || 'Sin bodega',
+        bodega_id: warehouseBalance.bodega_id,
+        bodega_es_chatarra: warehouseBalance.es_chatarra,
+        stock_inicial_bodega: stockInicialBodega,
+        stock_final_bodega: stockFinalBodega,
         tipo_movimiento:
           this.normalizeMovementType(row.tipo_movimiento) ||
           (entrada > 0 ? 'INGRESO' : 'SALIDA'),
@@ -1082,6 +1121,8 @@ export class KardexService
       };
     });
 
+    const saldosPorBodega = [...(balancesByProduct.get(normalizedProductId)?.values() ?? [])];
+    const stockInicial = saldosPorBodega.reduce((total, bodega) => total + bodega.stock_inicial, 0);
     this.applyRunningBalanceToMovements(movements, stockInicial);
 
     return {
@@ -1110,7 +1151,8 @@ export class KardexService
         stock_inicial: stockInicial,
         entradas: totalEntradas,
         salidas: totalSalidas,
-        stock_final: Math.max(stockInicial + totalEntradas - totalSalidas, 0),
+        stock_final: saldosPorBodega.reduce((total, bodega) => total + bodega.stock_final, 0),
+        saldos_por_bodega: saldosPorBodega,
         movimientos_count: movements.length,
       },
       movements,
@@ -2309,13 +2351,13 @@ export class KardexService
    *
    *   stock_inicial = stock_hoy - entradas(desde la fecha) + salidas(desde la fecha)
    */
-  private async getInitialStockByProduct(
+  private async getOpeningBalancesByWarehouse(
     productIds: string[],
     fromDate: Date,
     sucursalId?: string | null,
     warehouseId?: string | null,
   ) {
-    const out = new Map<string, number>();
+    const out = new Map<string, Map<string, KardexWarehouseBalance>>();
     if (!productIds.length) return out;
 
     const stockQb = this.stockRepo
@@ -2335,13 +2377,15 @@ export class KardexService
       stockQb.andWhere('stock.bodega_id = :warehouseId', { warehouseId });
     }
 
-    const stockRows = await stockQb
-      .select([
+    stockQb.select([
         'stock.producto_id AS producto_id',
+        'stock.bodega_id AS bodega_id',
+        'bodega.codigo AS bodega_codigo',
+        'bodega.nombre AS bodega_nombre',
+        'bodega.es_chatarra AS bodega_es_chatarra',
         'COALESCE(SUM(stock.stock_actual), 0) AS stock_actual',
       ])
-      .groupBy('stock.producto_id')
-      .getRawMany<Record<string, unknown>>();
+      .groupBy('stock.producto_id, stock.bodega_id, bodega.codigo, bodega.nombre, bodega.es_chatarra');
 
     // Movimientos desde la fecha de corte hasta HOY, no solo hasta el fin del
     // rango: el stock de la bodega es de hoy, asi que hay que deshacer todo lo
@@ -2366,52 +2410,64 @@ export class KardexService
       movementQb.andWhere('kardex.bodega_id = :warehouseId', { warehouseId });
     }
 
-    const movementRows = await movementQb
-      .select([
+    movementQb.select([
         'kardex.producto_id AS producto_id',
+        'kardex.bodega_id AS bodega_id',
+        'bodega.codigo AS bodega_codigo',
+        'bodega.nombre AS bodega_nombre',
+        'bodega.es_chatarra AS bodega_es_chatarra',
         'COALESCE(SUM(kardex.entrada_cantidad), 0) AS entradas',
         'COALESCE(SUM(kardex.salida_cantidad), 0) AS salidas',
       ])
-      .groupBy('kardex.producto_id')
-      .getRawMany<Record<string, unknown>>();
+      .groupBy('kardex.producto_id, kardex.bodega_id, bodega.codigo, bodega.nombre, bodega.es_chatarra');
 
-    const movementsByProduct = new Map<
-      string,
-      { entradas: number; salidas: number }
-    >();
-    for (const row of movementRows) {
-      const productId = this.toText(row.producto_id);
-      if (!productId) continue;
-      movementsByProduct.set(productId, {
-        entradas: this.toNumber(row.entradas, 0),
-        salidas: this.toNumber(row.salidas, 0),
-      });
-    }
-
-    const productsWithStock = new Set<string>();
+    const [stockRows, movementRows] = await Promise.all([
+      stockQb.getRawMany<Record<string, unknown>>(),
+      movementQb.getRawMany<Record<string, unknown>>(),
+    ]);
     for (const row of stockRows) {
-      const productId = this.toText(row.producto_id);
-      if (!productId) continue;
-      productsWithStock.add(productId);
-      const movements = movementsByProduct.get(productId);
-      const inicial =
-        this.toNumber(row.stock_actual, 0) -
-        (movements?.entradas ?? 0) +
-        (movements?.salidas ?? 0);
-      // Una existencia no puede ser negativa: si el descuadre sobrevive al
-      // recalculo, se muestra cero antes que un numero imposible.
-      out.set(productId, Math.max(inicial, 0));
+      this.getWarehouseBalance(out, row).stock_inicial = this.toNumber(row.stock_actual, 0);
     }
-
-    // Material que ya no tiene fila de stock (se dio de baja en la bodega)
-    // pero si movimientos en el rango: su saldo previo se deduce igual, con
-    // stock actual cero.
-    for (const [productId, movements] of movementsByProduct.entries()) {
-      if (productsWithStock.has(productId)) continue;
-      out.set(productId, Math.max(movements.salidas - movements.entradas, 0));
+    for (const row of movementRows) {
+      const balance = this.getWarehouseBalance(out, row);
+      balance.stock_inicial += this.toNumber(row.salidas, 0) - this.toNumber(row.entradas, 0);
+    }
+    for (const warehouses of out.values()) {
+      for (const balance of warehouses.values()) {
+        balance.stock_inicial = Math.max(balance.stock_inicial, 0);
+        balance.stock_final = balance.stock_inicial;
+      }
     }
 
     return out;
+  }
+
+  private getWarehouseBalance(
+    byProduct: Map<string, Map<string, KardexWarehouseBalance>>,
+    row: Record<string, unknown>,
+  ) {
+    const productId = this.toText(row.producto_id);
+    const warehouseId = this.toText(row.bodega_id);
+    let warehouses = byProduct.get(productId);
+    if (!warehouses) {
+      warehouses = new Map();
+      byProduct.set(productId, warehouses);
+    }
+    let balance = warehouses.get(warehouseId);
+    if (!balance) {
+      balance = {
+        bodega_id: warehouseId,
+        bodega: [this.toText(row.bodega_codigo), this.toText(row.bodega_nombre)]
+          .filter(Boolean).join(' - ') || 'Sin bodega',
+        es_chatarra: row.bodega_es_chatarra === true,
+        stock_inicial: 0,
+        entradas: 0,
+        salidas: 0,
+        stock_final: 0,
+      };
+      warehouses.set(warehouseId, balance);
+    }
+    return balance;
   }
 
   /**
