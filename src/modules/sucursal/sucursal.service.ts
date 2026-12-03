@@ -3,6 +3,7 @@ import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
 import { Brackets, DataSource, DeepPartial, EntityManager, QueryFailedError, Repository } from 'typeorm';
 import { CrudService } from '../../common/crud/crud.service';
 import { Sucursal } from '../entities/sucursal.entity';
+import { getHistoricalSucursalScope } from './sucursal-list-access';
 
 function handleSucursalWriteError(error: unknown): never {
   if (error instanceof QueryFailedError) {
@@ -31,15 +32,26 @@ export class SucursalService extends CrudService<Sucursal> {
     return super.update(id, payload).catch(handleSucursalWriteError);
   }
 
-  async findAllScoped(page = 1, limit = 10, search?: string, sucursalId?: string | null) {
+  async findAllScoped(
+    page = 1,
+    limit = 10,
+    search?: string,
+    sucursalId?: string | null,
+    historical?: { authorization?: string },
+  ) {
     const safePage = Number.isFinite(+page) && +page > 0 ? +page : 1;
     const safeLimit =
       Number.isFinite(+limit) && +limit > 0 ? Math.min(+limit, 1000) : 10;
     const normalizedSearch = String(search ?? '').trim();
 
-    const qb = this.repository
-      .createQueryBuilder('sucursal')
-      .where('sucursal.is_deleted = false');
+    const qb = this.repository.createQueryBuilder('sucursal');
+    if (historical) {
+      const assigned = await getHistoricalSucursalScope(this.dataSource, historical.authorization);
+      qb.select(['sucursal.id', 'sucursal.codigo', 'sucursal.nombre', 'sucursal.status', 'sucursal.is_deleted']);
+      if (assigned.length) qb.andWhere('sucursal.id IN (:...assigned)', { assigned });
+    } else {
+      qb.where('sucursal.is_deleted = false');
+    }
 
     if (sucursalId) {
       qb.andWhere('sucursal.id = :sucursalId', { sucursalId });
