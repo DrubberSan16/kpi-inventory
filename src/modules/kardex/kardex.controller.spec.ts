@@ -37,3 +37,24 @@ describe('KardexController permisos para precios de ingreso', () => {
     expect(service.getIncomePriceReference).not.toHaveBeenCalled();
   });
 });
+
+describe('KardexController rotación de inventario', () => {
+  it.each([['true', true], [undefined, false]])(
+    'respeta el período y la sucursal con detalle=%s',
+    async (detail, expected) => {
+      const snapshot = { bodegas: [{ codigo: 'BOD-002' }] };
+      const getInventoryRotation = jest.fn().mockResolvedValue(snapshot);
+      const controller = new KardexController({ getInventoryRotation } as unknown as KardexService);
+
+      await expect(controller.getInventoryRotation(
+        { headers: { 'x-sucursal-id': 'tiputini' } },
+        '2026-11-04',
+        '2026-12-03',
+        detail,
+      )).resolves.toEqual({ data: snapshot });
+      expect(getInventoryRotation).toHaveBeenCalledWith(
+        '2026-11-04', '2026-12-03', 'tiputini', expected,
+      );
+    },
+  );
+});
