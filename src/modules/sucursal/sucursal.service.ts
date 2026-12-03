@@ -1,8 +1,18 @@
-import { Injectable } from '@nestjs/common';
+import { ConflictException, Injectable } from '@nestjs/common';
 import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
-import { Brackets, DataSource, EntityManager, Repository } from 'typeorm';
+import { Brackets, DataSource, DeepPartial, EntityManager, QueryFailedError, Repository } from 'typeorm';
 import { CrudService } from '../../common/crud/crud.service';
 import { Sucursal } from '../entities/sucursal.entity';
+
+function handleSucursalWriteError(error: unknown): never {
+  if (error instanceof QueryFailedError) {
+    const cause = error.driverError as Error & { code?: string; constraint?: string };
+    if (cause.code === '23505' && cause.constraint === 'tb_sucursal_codigo_key') {
+      throw new ConflictException('El código de sucursal ya está en uso. Ingresa otro código.');
+    }
+  }
+  throw error;
+}
 
 @Injectable()
 export class SucursalService extends CrudService<Sucursal> {
@@ -11,6 +21,14 @@ export class SucursalService extends CrudService<Sucursal> {
     @InjectDataSource() private readonly dataSource: DataSource,
   ) {
     super(repository);
+  }
+
+  override create(payload: DeepPartial<Sucursal>) {
+    return super.create(payload).catch(handleSucursalWriteError);
+  }
+
+  override update(id: string, payload: DeepPartial<Sucursal>) {
+    return super.update(id, payload).catch(handleSucursalWriteError);
   }
 
   async findAllScoped(page = 1, limit = 10, search?: string, sucursalId?: string | null) {
