@@ -93,6 +93,13 @@ type ManualMovementPayload = {
 const KARDEX_ENTRY_FIRST_ORDER =
   "CASE WHEN UPPER(TRIM(COALESCE(kardex.tipo_movimiento, ''))) = 'INGRESO' THEN 0 ELSE 1 END";
 
+// Los ingresos de apertura de CPT se cargaron antes de dar de baja la BOD-003 duplicada.
+const CPT_WAREHOUSE_HISTORY = {
+  archived: '6fc9e230-af5e-423c-90e1-617f27eba4ff',
+  active: '6c451936-73d4-4d35-9ee4-0f1b70c0ade5',
+};
+const MATERIAL_REPORT_WAREHOUSE_ID = 'COALESCE(bodega.id, kardex.bodega_id)';
+
 type MovementDocumentDetailPayload = {
   producto_id?: string;
   cantidad?: string | number;
@@ -536,6 +543,30 @@ export class KardexService
     };
   }
 
+  private createMaterialKardexQuery() {
+    return this.repository
+      .createQueryBuilder('kardex')
+      .leftJoin(
+        Bodega,
+        'bodega_historica',
+        `bodega_historica.id = kardex.bodega_id
+          AND bodega_historica.id = :archivedCptWarehouse
+          AND bodega_historica.is_deleted = true
+          AND kardex.fecha < bodega_historica.deleted_at
+          AND kardex.tipo_movimiento = 'INGRESO'
+          AND kardex.fifo_origen = 'SALDO_INICIAL'`,
+        { archivedCptWarehouse: CPT_WAREHOUSE_HISTORY.archived },
+      )
+      .leftJoin(
+        Bodega,
+        'bodega',
+        `bodega.id = CASE WHEN bodega_historica.id IS NULL THEN kardex.bodega_id ELSE :activeCptWarehouse END
+          AND bodega.is_deleted = false
+          AND (bodega_historica.id IS NULL OR bodega.sucursal_id = bodega_historica.sucursal_id)`,
+        { activeCptWarehouse: CPT_WAREHOUSE_HISTORY.active },
+      );
+  }
+
   async getMaterialSummary(
     params?: {
       desde?: string | null;
@@ -568,13 +599,7 @@ export class KardexService
         ? Math.min(Number(params?.limit), 1000)
         : 10;
 
-    const baseQb = this.repository
-      .createQueryBuilder('kardex')
-      .leftJoin(
-        Bodega,
-        'bodega',
-        'bodega.id = kardex.bodega_id AND bodega.is_deleted = false',
-      )
+    const baseQb = this.createMaterialKardexQuery()
       .innerJoin(Producto, 'producto', this.visibleProductJoinCondition)
       .leftJoin(
         Linea,
@@ -621,7 +646,7 @@ export class KardexService
     }
 
     if (warehouseId) {
-      baseQb.andWhere('kardex.bodega_id = :warehouseId', { warehouseId });
+      baseQb.andWhere(`${MATERIAL_REPORT_WAREHOUSE_ID} = :warehouseId`, { warehouseId });
     }
     if (productId) {
       baseQb.andWhere('kardex.producto_id = :productId', { productId });
@@ -746,14 +771,14 @@ export class KardexService
         .andWhere('kardex.producto_id IN (:...balanceProductIds)', { balanceProductIds: productIds })
         .select([
           'kardex.producto_id AS producto_id',
-          'kardex.bodega_id AS bodega_id',
+          `${MATERIAL_REPORT_WAREHOUSE_ID} AS bodega_id`,
           'bodega.codigo AS bodega_codigo',
           'bodega.nombre AS bodega_nombre',
           'bodega.es_chatarra AS bodega_es_chatarra',
           'COALESCE(SUM(CASE WHEN kardex.is_deleted = false THEN kardex.entrada_cantidad ELSE 0 END), 0) AS entradas',
           'COALESCE(SUM(CASE WHEN kardex.is_deleted = false THEN kardex.salida_cantidad ELSE 0 END), 0) AS salidas',
         ])
-        .groupBy('kardex.producto_id, kardex.bodega_id, bodega.codigo, bodega.nombre, bodega.es_chatarra')
+        .groupBy(`kardex.producto_id, ${MATERIAL_REPORT_WAREHOUSE_ID}, bodega.codigo, bodega.nombre, bodega.es_chatarra`)
         .getRawMany<Record<string, unknown>>(),
     ]);
     for (const row of periodRows) {
@@ -853,13 +878,7 @@ export class KardexService
     const warehouseId = this.toText(params?.bodega_id);
     const includeAnnulled = params?.include_annulled === true;
 
-    const qb = this.repository
-      .createQueryBuilder('kardex')
-      .leftJoin(
-        Bodega,
-        'bodega',
-        'bodega.id = kardex.bodega_id AND bodega.is_deleted = false',
-      )
+    const qb = this.createMaterialKardexQuery()
       .innerJoin(Producto, 'producto', this.visibleProductJoinCondition)
       .leftJoin(
         Linea,
@@ -912,7 +931,7 @@ export class KardexService
     }
 
     if (warehouseId) {
-      qb.andWhere('kardex.bodega_id = :warehouseId', { warehouseId });
+      qb.andWhere(`${MATERIAL_REPORT_WAREHOUSE_ID} = :warehouseId`, { warehouseId });
     }
     this.applyEquipmentWorkOrderFilter(qb, params?.equipment_id);
 
@@ -931,7 +950,7 @@ export class KardexService
         'kardex.fecha AS fecha',
         'kardex.created_at AS created_at',
         'kardex.producto_id AS producto_id',
-        'kardex.bodega_id AS bodega_id',
+        `${MATERIAL_REPORT_WAREHOUSE_ID} AS bodega_id`,
         'kardex.entrada_cantidad AS entrada_cantidad',
         'kardex.salida_cantidad AS salida_cantidad',
         'kardex.saldo_cantidad AS saldo_cantidad',
@@ -1349,9 +1368,21 @@ export class KardexService
       throw new NotFoundException('El documento de bodega no existe.');
     }
 
+    let isHistoricalCptIncome = false;
+    if (
+      movement.bodega_destino_id === CPT_WAREHOUSE_HISTORY.archived &&
+      movement.tipo_documento === 'INGRESO_BODEGA'
+    ) {
+      const historical = this.createMaterialKardexQuery()
+        .where('kardex.movimiento_id = :id', { id })
+        .andWhere('bodega_historica.id IS NOT NULL AND bodega.id = :activeCptWarehouse');
+      this.applyKardexRecordVisibility(historical, includeAnnulled);
+      isHistoricalCptIncome = await historical.getExists();
+    }
+
     const warehouses = [
       this.toText(movement.bodega_origen_id),
-      this.toText(movement.bodega_destino_id),
+      isHistoricalCptIncome ? CPT_WAREHOUSE_HISTORY.active : this.toText(movement.bodega_destino_id),
     ].filter(Boolean);
 
     if (sucursalId && warehouses.length) {
@@ -1370,12 +1401,14 @@ export class KardexService
     const [hydrated] = await this.hydrateMovementDocuments(
       [movement],
       includeAnnulled,
+      isHistoricalCptIncome ? CPT_WAREHOUSE_HISTORY.archived : undefined,
     );
     if (!hydrated) return null;
     return {
       ...hydrated,
       // Un documento ya anulado no vuelve a anularse.
       anulable_desde_kardex:
+        !isHistoricalCptIncome &&
         hydrated.anulado !== true &&
         (await this.isKardexManualMovement(this.dataSource, movement)),
     };
@@ -2428,13 +2461,7 @@ export class KardexService
     // Movimientos desde la fecha de corte hasta HOY, no solo hasta el fin del
     // rango: el stock de la bodega es de hoy, asi que hay que deshacer todo lo
     // que paso despues del corte para llegar al saldo de ese dia.
-    const movementQb = this.repository
-      .createQueryBuilder('kardex')
-      .leftJoin(
-        Bodega,
-        'bodega',
-        'bodega.id = kardex.bodega_id AND bodega.is_deleted = false',
-      )
+    const movementQb = this.createMaterialKardexQuery()
       .where('kardex.is_deleted = false')
       .andWhere('kardex.producto_id IN (:...productIds)', { productIds })
       .andWhere('kardex.fecha >= :fromDate', { fromDate });
@@ -2445,19 +2472,19 @@ export class KardexService
       movementQb.andWhere('bodega.sucursal_id = :sucursalId', { sucursalId });
     }
     if (warehouseId) {
-      movementQb.andWhere('kardex.bodega_id = :warehouseId', { warehouseId });
+      movementQb.andWhere(`${MATERIAL_REPORT_WAREHOUSE_ID} = :warehouseId`, { warehouseId });
     }
 
     movementQb.select([
         'kardex.producto_id AS producto_id',
-        'kardex.bodega_id AS bodega_id',
+        `${MATERIAL_REPORT_WAREHOUSE_ID} AS bodega_id`,
         'bodega.codigo AS bodega_codigo',
         'bodega.nombre AS bodega_nombre',
         'bodega.es_chatarra AS bodega_es_chatarra',
         'COALESCE(SUM(kardex.entrada_cantidad), 0) AS entradas',
         'COALESCE(SUM(kardex.salida_cantidad), 0) AS salidas',
       ])
-      .groupBy('kardex.producto_id, kardex.bodega_id, bodega.codigo, bodega.nombre, bodega.es_chatarra');
+      .groupBy(`kardex.producto_id, ${MATERIAL_REPORT_WAREHOUSE_ID}, bodega.codigo, bodega.nombre, bodega.es_chatarra`);
 
     const [stockRows, movementRows] = await Promise.all([
       stockQb.getRawMany<Record<string, unknown>>(),
@@ -2516,6 +2543,7 @@ export class KardexService
   private async hydrateMovementDocuments(
     rows: MovimientoInventario[],
     includeAnnulled = false,
+    historicalWarehouseId?: string,
   ) {
     if (!rows.length) return [];
 
@@ -2540,7 +2568,7 @@ export class KardexService
       warehouseIds.length
         ? this.bodegaRepo.find({
             where: warehouseIds.map((id) =>
-              includeAnnulled ? { id } : { id, is_deleted: false },
+              includeAnnulled || id === historicalWarehouseId ? { id } : { id, is_deleted: false },
             ),
           })
         : Promise.resolve([] as Bodega[]),

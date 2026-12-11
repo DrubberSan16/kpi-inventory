@@ -1262,6 +1262,21 @@ describe('KardexService stock inicial del rango', () => {
     return service as unknown as InitialStockResolver;
   };
 
+  it('descuenta el ingreso histórico de CPT del stock actual antes de mostrarlo en el rango', async () => {
+    const cpt = '6c451936-73d4-4d35-9ee4-0f1b70c0ade5';
+    const stock = [{ producto_id: PRODUCT, bodega_id: cpt, stock_actual: '9' }];
+    const historicIncome = [{ producto_id: PRODUCT, bodega_id: cpt, entradas: '9', salidas: '0' }];
+
+    const fromBeforeIncome = await buildResolver(stock, historicIncome)
+      .getOpeningBalancesByWarehouse([PRODUCT], new Date('2026-07-31T00:00:00'), null, cpt);
+    const fromAfterIncome = await buildResolver(stock, [])
+      .getOpeningBalancesByWarehouse([PRODUCT], new Date('2026-08-02T00:00:00'), null, cpt);
+
+    expect(fromBeforeIncome.get(PRODUCT)?.size).toBe(1);
+    expect(fromBeforeIncome.get(PRODUCT)?.get(cpt)?.stock_inicial).toBe(0);
+    expect(fromAfterIncome.get(PRODUCT)?.get(cpt)?.stock_inicial).toBe(9);
+  });
+
   it('reconstruye el saldo previo desde el stock real de la bodega', async () => {
     // El caso que rompia: un material sin kardex anterior al rango, con 5 en
     // bodega y una sola salida dentro del rango. Antes arrancaba en cero y el
