@@ -1,7 +1,10 @@
+import type { ExecutionContext } from '@nestjs/common';
+import { firstValueFrom, of } from 'rxjs';
 import {
   canRoleSetIncomeUnitCost,
   canRoleSaveUnpricedIncome,
   canRoleViewMaterialCosts,
+  MaterialCostVisibilityInterceptor,
   isIncomePriceReferenceRequest,
   stripMaterialCosts,
 } from './material-cost-visibility.interceptor';
@@ -28,6 +31,27 @@ describe('material cost visibility', () => {
       expect(canRoleViewMaterialCosts(roleName)).toBe(false);
     },
   );
+
+  it.each([
+    ['9156f7a1-9d06-4275-98f5-3a6ad4f87b07', true],
+    ['otro-supervisor', false],
+    [undefined, false],
+  ] as const)('aplica la excepción solo por identidad autenticada (%s)', async (userId, allowed) => {
+    const headers = {
+      'x-role-name': 'Supervisor',
+      'x-user-id': userId,
+      'x-user-name': 'mauro.macias',
+    };
+    const context = {
+      switchToHttp: () => ({ getRequest: () => ({ headers, method: 'GET' }) }),
+    } as ExecutionContext;
+    const response = new MaterialCostVisibilityInterceptor().intercept(context, {
+      handle: () => of({ cantidad: 2, precio: 12 }),
+    });
+    expect(await firstValueFrom(response)).toEqual(
+      allowed ? { cantidad: 2, precio: 12 } : { cantidad: 2 },
+    );
+  });
 
   it('retira costos anidados sin alterar cantidades', () => {
     expect(
