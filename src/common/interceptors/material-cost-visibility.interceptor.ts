@@ -21,6 +21,13 @@ const AUTHORIZED_COST_ROLES = new Set([
   'SUPER ADMIN',
 ]);
 
+// Excepción individual de consulta. El gateway valida la identidad de la sesión.
+const COST_VIEWER_ID = '9156f7a1-9d06-4275-98f5-3a6ad4f87b07';
+
+export function canViewMaterialCosts(roleName: unknown, userId: unknown): boolean {
+  return canRoleViewMaterialCosts(roleName) || userId === COST_VIEWER_ID;
+}
+
 const MATERIAL_COST_KEY =
   /costo|precio|subtotal|monto|utilidad|descuento|iva_total|valor_(?:unitario|total)|total_cost|unit_cost/i;
 const CONTEXTUAL_MATERIAL_COST_KEY = /^(?:total|iva|iva_porcentaje|tipo_cambio)$/i;
@@ -102,7 +109,9 @@ export class MaterialCostVisibilityInterceptor implements NestInterceptor {
   intercept(context: ExecutionContext, next: CallHandler): Observable<unknown> {
     const request = context.switchToHttp().getRequest<Request>();
     const roleName = request?.headers?.['x-role-name'];
-    if (canRoleViewMaterialCosts(roleName)) return next.handle();
+    if (canViewMaterialCosts(roleName, request?.headers?.['x-user-id'])) {
+      return next.handle();
+    }
     const allowIncomeUnitCost = canRoleSetIncomeUnitCost(roleName) &&
       isIncomePriceReferenceRequest(request.method, request.originalUrl || request.url);
     return next.handle().pipe(map((payload) => stripMaterialCosts(payload, allowIncomeUnitCost)));
