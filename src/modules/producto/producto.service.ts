@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, OnModuleInit } from '@nestjs/common';
+import { ConflictException, Injectable, NotFoundException, OnModuleInit } from '@nestjs/common';
 import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
 import {
   Brackets,
@@ -116,7 +116,7 @@ export class ProductoService
       );
       const entity = manager.create(Producto, normalizedPayload);
       return manager.save(Producto, entity);
-    });
+    }).catch((error: unknown) => this.translateCodeConflict(error, payload.codigo));
   }
 
   async update(id: string, payload: DeepPartial<Producto>) {
@@ -135,6 +135,25 @@ export class ProductoService
       );
       const merged = manager.merge(Producto, current, normalizedPayload);
       return manager.save(Producto, merged);
+    }).catch((error: unknown) => this.translateCodeConflict(error, payload.codigo));
+  }
+
+  // PostgreSQL aborta la transacción al violar UNIQUE. Consultar el catálogo
+  // solo después del rollback y dejar que la restricción arbitre las carreras.
+  private async translateCodeConflict(error: unknown, codigo?: string): Promise<never> {
+    const db = (error as any)?.driverError ?? error;
+    if (db?.code !== '23505' || db.constraint !== 'tb_producto_codigo_key') throw error;
+    const existing = codigo && await this.repository.findOne({
+      where: { codigo }, select: { codigo: true, is_deleted: true },
+    });
+    const retired = Boolean(existing && existing.is_deleted);
+    throw new ConflictException({
+      statusCode: 409,
+      code: retired ? 'PRODUCT_RETIRED' : 'PRODUCT_CODE_CONFLICT',
+      codigo,
+      message: retired
+        ? 'El código pertenece a un producto retirado. Solicita a Sistemas la revisión de su historial antes de reutilizarlo.'
+        : 'Ya existe un producto con ese código. Verifica el catálogo o corrige el código.',
     });
   }
 
