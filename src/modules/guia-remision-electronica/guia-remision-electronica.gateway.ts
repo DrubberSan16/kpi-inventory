@@ -14,6 +14,8 @@ type GuideStatusSocketPayload = {
 };
 
 @WebSocketGateway({
+  // Socket.IO conserva el identificador privado y el último offset recibido.
+  connectionStateRecovery: { maxDisconnectionDuration: 120_000, skipMiddlewares: false },
   namespace: '/guide-status',
   path: '/kpi_inventory/socket.io',
   cors: {
@@ -43,15 +45,20 @@ export class GuiaRemisionElectronicaGateway implements OnGatewayInit {
             signal: AbortSignal.timeout(5000),
           },
         );
-        if (!response.ok) throw new Error(`invalid-token-${response.status}`);
+        if (response.status === 401 || response.status === 403) return next(new Error('unauthorized'));
+        if (!response.ok) throw new Error('session-service-unavailable');
         const payload = (await response.json()) as { user?: Record<string, unknown> };
-        client.data.authUser = payload.user ?? {};
+        const previous = client.data.authUser;
+        if (!payload.user?.userId || (client.recovered && previous?.userId !== payload.user.userId)) {
+          return next(new Error('unauthorized'));
+        }
+        client.data.authUser = payload.user;
         next();
       } catch (error) {
         this.logger.warn(
           `Conexión WebSocket de guías rechazada: ${error instanceof Error ? error.message : 'authentication-failed'}`,
         );
-        next(new Error('unauthorized'));
+        next(new Error('session-service-unavailable'));
       }
     });
   }

@@ -54,6 +54,12 @@ export class GuiaRemisionElectronicaController {
         ? 'Guia autorizada correctamente en el SRI.'
         : 'La guia se encuentra autorizada en el SRI.';
     }
+    if (status === 'SIN_RESPUESTA' || emission === 'SIN_RESPUESTA') {
+      return 'Sin respuesta del SRI. Se consultará el estado por clave de acceso.';
+    }
+    if (status === 'PENDIENTE' || emission === 'PENDIENTE') {
+      return 'Autorización en curso. No se ha duplicado el envío.';
+    }
     if (status === 'RECIBIDA' || emission === 'RECIBIDA') {
       return action === 'authorize'
         ? 'La guia fue recibida por el SRI y está pendiente de autorización.'
@@ -246,12 +252,13 @@ export class GuiaRemisionElectronicaController {
     @Headers('x-role-name') roleName: string | undefined,
     @Param('transferId') transferId: string,
     @Body() payload: GenerateGuideFromTransferDto,
+    @Headers('x-user-name') actor?: string,
   ) {
     return {
       message: 'Guia de remision generada correctamente.',
       data: await this.service.generateFromTransfer(
         transferId,
-        payload,
+        { ...payload, updated_by: actor || payload.updated_by },
         roleName,
       ),
     };
@@ -264,8 +271,9 @@ export class GuiaRemisionElectronicaController {
   async consultAuthorization(
     @Param('guideId') guideId: string,
     @Body('updated_by') updatedBy?: string,
+    @Headers('x-user-name') actor?: string,
   ) {
-    const payload = await this.service.consultAuthorization(guideId, updatedBy);
+    const payload = await this.service.consultAuthorization(guideId, actor || updatedBy);
     return {
       message: this.buildGuideSriMessage(payload, 'consult'),
       data: payload,
@@ -280,8 +288,9 @@ export class GuiaRemisionElectronicaController {
   async authorizeGuide(
     @Param('guideId') guideId: string,
     @Body('updated_by') updatedBy?: string,
+    @Headers('x-user-name') actor?: string,
   ) {
-    const payload = await this.service.authorizeGuide(guideId, updatedBy);
+    const payload = await this.service.authorizeGuide(guideId, actor || updatedBy);
     return {
       message: this.buildGuideSriMessage(payload, 'authorize'),
       data: payload,

@@ -47,6 +47,8 @@ const SRI_TAXPAYER_LOOKUP_URL =
 const SRI_ESTABLISHMENT_LOOKUP_URL =
   'https://srienlinea.sri.gob.ec/sri-catastro-sujeto-servicio-internet/rest/Establecimiento/consultarPorNumeroRuc';
 const APP_TIME_ZONE = 'America/Guayaquil';
+class SriTransportError extends Error {}
+
 const GUIDE_STATUS_TRACK_DELAY_MS = 15000;
 const GUIDE_STATUS_TRACK_MAX_ATTEMPTS = 20;
 
@@ -153,7 +155,7 @@ export class GuiaRemisionElectronicaService
             upper(coalesce(guide.estado_emision, '')) IN (:...pendingStates)
             OR upper(coalesce(guide.sri_estado, '')) IN (:...pendingStates)
           )`,
-          { pendingStates: ['RECIBIDA', 'PENDIENTE'] },
+          { pendingStates: ['RECIBIDA', 'PENDIENTE', 'SIN_RESPUESTA'] },
         )
         .andWhere(`upper(coalesce(guide.estado_emision, '')) <> 'AUTORIZADA'`)
         .andWhere(`upper(coalesce(guide.sri_estado, '')) <> 'AUTORIZADO'`)
@@ -1049,7 +1051,7 @@ export class GuiaRemisionElectronicaService
     dto: GenerateGuideFromTransferDto,
     roleName?: string,
   ) {
-    return this.dataSource.transaction(async (manager) => {
+    const generated = await this.dataSource.transaction(async (manager) => {
       // Serializa la lectura del detalle con la edicion de la TB. Una guia
       // nunca puede generarse con un detalle que cambie antes del commit.
       await manager.query(
@@ -1059,6 +1061,7 @@ export class GuiaRemisionElectronicaService
       const userName = this.resolveUser(dto.updated_by || dto.created_by);
 
       let existingGuide = await manager.findOne(GuiaRemisionElectronica, {
+        lock: { mode: 'pessimistic_write' },
         where: { transferencia_bodega_id: transferId, is_deleted: false },
         select: {
           id: true,
@@ -1110,6 +1113,9 @@ export class GuiaRemisionElectronicaService
         } as any,
       });
 
+      if (existingGuide && this.isGuidePendingAuthorization(existingGuide)) {
+        throw new BadRequestException('Consulta el estado de la clave pendiente antes de regenerar la guía.');
+      }
       const shouldRegenerateExistingGuide = Boolean(
         existingGuide && dto.forzar_regeneracion !== false,
       );
@@ -1365,7 +1371,9 @@ export class GuiaRemisionElectronicaService
         ),
         fecha_emision_doc_sustento: normalizedFechaEmisionDocSustento,
         detalle_snapshot: enrichedDetails,
-        info_adicional: infoAdicional,
+        // Metadato interno, excluido del XML. Las guías previas a la bitácora
+        // pudieron haber sido enviadas aunque el rollback las dejara FIRMADAS.
+        info_adicional: { ...infoAdicional, sri_envio_controlado: true },
       };
 
       const xmlInfoAdicional = Object.entries(infoAdicional).reduce<
@@ -1422,101 +1430,135 @@ export class GuiaRemisionElectronicaService
 
       const saved = await manager.save(GuiaRemisionElectronica, entity);
 
-      let finalGuide = saved;
-      if (dto.emitir_y_enviar) {
-        finalGuide = await this.sendGuideToSri(saved.id, manager, userName);
-      }
-      this.emitGuideStatusUpdate(finalGuide, 'generate');
-      this.syncGuideStatusTracking(finalGuide, userName);
-      return this.toGuideResponse(finalGuide);
+      return saved;
     });
+    this.emitGuideStatusUpdate(generated, 'generate');
+    if (dto.emitir_y_enviar) {
+      return this.authorizeGuide(generated.id, dto.updated_by || dto.created_by);
+    }
+    return this.toGuideResponse(generated);
   }
 
   async consultAuthorization(guideId: string, updatedBy?: string) {
-    return this.dataSource.transaction(async (manager) => {
-      const guide = await this.findGuideOrFail(guideId, manager);
-      const result = await this.invokeAuthorizationWs(
-        guide.ambiente,
-        guide.clave_acceso,
-      );
-      guide.sri_authorization_response = result.raw;
-      guide.sri_messages = result.messages;
-      guide.sri_estado = result.authorizationState || result.state || null;
-      guide.numero_autorizacion =
-        result.authorizationNumber || guide.numero_autorizacion || null;
-      guide.fecha_autorizacion = result.authorizationDate
-        ? new Date(result.authorizationDate)
-        : guide.fecha_autorizacion || null;
-      guide.estado_emision = this.resolveEmissionStatus(
-        result.authorizationState || result.state || 'PENDIENTE',
-      );
-      guide.updated_by = this.resolveUser(updatedBy);
-      const saved = await manager.save(GuiaRemisionElectronica, guide);
-      this.emitGuideStatusUpdate(saved, 'consult');
-      this.syncGuideStatusTracking(saved, updatedBy);
-      return this.toGuideResponse(saved);
-    });
+    return this.runSriOperation(guideId, 'consult', updatedBy);
   }
 
   async authorizeGuide(guideId: string, updatedBy?: string) {
-    return this.dataSource.transaction(async (manager) => {
+    return this.runSriOperation(guideId, 'authorize', updatedBy);
+  }
+
+  private async runSriOperation(
+    guideId: string,
+    source: 'authorize' | 'consult' | 'tracker',
+    updatedBy?: string | null,
+    attempt = 1,
+  ): Promise<ReturnType<GuiaRemisionElectronicaService['toGuideResponse']>> {
+    const user = source === 'tracker' ? 'SYSTEM' : this.resolveUser(updatedBy);
+    const reserved = await this.dataSource.transaction(async manager => {
       const guide = await this.findGuideOrFail(guideId, manager);
-      const normalizedEmission = String(guide.estado_emision || '')
-        .trim()
-        .toUpperCase();
-      const normalizedSri = String(guide.sri_estado || '')
-        .trim()
-        .toUpperCase();
-
-      if (
-        normalizedEmission === 'AUTORIZADA' ||
-        normalizedSri === 'AUTORIZADO'
-      ) {
-        this.clearGuideStatusTracking(guide.id);
-        return this.toGuideResponse(guide);
+      if (this.isGuideAuthorized(guide) ||
+          (source === 'tracker' && !this.isGuidePendingAuthorization(guide))) return { guide };
+      if (source === 'authorize' && [guide.estado_emision, guide.sri_estado].includes('0')) {
+        throw new BadRequestException('La guía tiene estado SRI 0. Debes regenerarla antes de autorizar.');
       }
-
-      if (normalizedEmission === '0' || normalizedSri === '0') {
-        throw new BadRequestException(
-          'La guia tiene estado SRI 0. Debes regenerarla antes de solicitar una nueva autorizacion.',
-        );
-      }
-
-      if (normalizedEmission === 'RECIBIDA' || normalizedSri === 'RECIBIDA') {
-        const result = await this.invokeAuthorizationWs(
-          guide.ambiente,
-          guide.clave_acceso,
-        );
-        guide.sri_authorization_response = result.raw;
-        guide.sri_messages = result.messages;
-        guide.sri_estado = result.authorizationState || result.state || null;
-        guide.numero_autorizacion =
-          result.authorizationNumber || guide.numero_autorizacion || null;
-        guide.fecha_autorizacion = result.authorizationDate
-          ? new Date(result.authorizationDate)
-          : guide.fecha_autorizacion || null;
-        guide.estado_emision = this.resolveEmissionStatus(
-          result.authorizationState ||
-            result.state ||
-            guide.sri_estado ||
-            'RECIBIDA',
-        );
-        guide.updated_by = this.resolveUser(updatedBy);
-        const saved = await manager.save(GuiaRemisionElectronica, guide);
-        this.emitGuideStatusUpdate(saved, 'authorize');
-        this.syncGuideStatusTracking(saved, updatedBy);
-        return this.toGuideResponse(saved);
-      }
-
-      const saved = await this.sendGuideToSri(
-        guideId,
-        manager,
-        this.resolveUser(updatedBy),
+      // Persistir la reserva antes del SOAP. Tras una caída, consultar la clave,
+      // incluso si el proceso terminó antes de registrar la respuesta.
+      const [last] = await manager.query(
+        `SELECT estado, inicio > clock_timestamp() - interval '30 seconds' AS reciente
+         FROM kpi_inventory.tb_guia_sri_intento WHERE guia_id=$1 AND clave_acceso=$2
+         ORDER BY inicio DESC LIMIT 1`, [guide.id, guide.clave_acceso],
       );
-      this.emitGuideStatusUpdate(saved, 'authorize');
-      this.syncGuideStatusTracking(saved, updatedBy);
-      return this.toGuideResponse(saved);
+      if (last?.estado === 'EN_CURSO' && last.reciente) return { guide };
+      const signed = ['FIRMADA', 'GENERADA'].includes(guide.estado_emision);
+      const preflight = source === 'authorize' && signed && !last && !guide.sri_receipt_response
+        && guide.info_adicional?.sri_envio_controlado !== true;
+      const send = source === 'authorize' && signed && !preflight && !guide.sri_receipt_response
+        && (!last || last.estado === 'SIN_REGISTRO');
+      if (send && !guide.xml_signed) throw new BadRequestException('La guía no tiene XML firmado.');
+      const id = randomUUID();
+      await manager.query(
+        `INSERT INTO kpi_inventory.tb_guia_sri_intento
+         (id,guia_id,clave_acceso,operacion,usuario) VALUES ($1,$2,$3,$4,$5)`,
+        [id, guide.id, guide.clave_acceso, send ? 'recepcion' : 'consulta', user],
+      );
+      if (send || preflight) {
+        guide.estado_emision = 'PENDIENTE';
+        guide.updated_by = user;
+        await manager.save(GuiaRemisionElectronica, guide);
+      }
+      return { guide, id, send, preflight };
     });
+    const { guide, id, send } = reserved;
+    if (!id) {
+      if (this.isGuidePendingAuthorization(guide)) {
+        this.scheduleGuideStatusTracking(guide.id, user, attempt + 1);
+      }
+      return this.toGuideResponse(guide);
+    }
+    let state = 'SIN_RESPUESTA';
+    let raw: Record<string, unknown>;
+    let messages: unknown[] = [];
+    let auth: Awaited<ReturnType<GuiaRemisionElectronicaService['invokeAuthorizationWs']>> | undefined;
+    try {
+      if (send) {
+        const receipt = await this.invokeReceiptWs(guide.ambiente, guide.xml_signed!);
+        state = receipt.state || state;
+        raw = receipt.raw;
+        messages = receipt.messages;
+      } else {
+        auth = await this.invokeAuthorizationWs(guide.ambiente, guide.clave_acceso);
+        state = auth.authorizationState || auth.state || state;
+        // Solo una respuesta explícita sin comprobantes permite el primer envío
+        // de una guía antigua. Un timeout o una respuesta vacía nunca lo permite.
+        if (reserved.preflight && state === '0' &&
+            this.extractTagValue(auth.raw.response, 'numeroComprobantes') === '0') {
+          state = 'SIN_REGISTRO';
+        }
+        raw = auth.raw;
+        messages = auth.messages;
+      }
+    } catch (error) {
+      if (!(error instanceof SriTransportError)) throw error;
+      raw = { error: error.message };
+    }
+    if (state === 'SIN_RESPUESTA') {
+      messages = [{ mensaje: 'No se obtuvo una respuesta válida. Se consultará la clave sin volver a enviar el XML.' }];
+    }
+    const saved = await this.dataSource.transaction(async manager => {
+      const current = await this.findGuideOrFail(guideId, manager);
+      await manager.query(
+        `UPDATE kpi_inventory.tb_guia_sri_intento SET fin=clock_timestamp(), estado=$2, respuesta=$3::jsonb WHERE id=$1`,
+        [id, state, JSON.stringify(raw)],
+      );
+      const [latest] = await manager.query(
+        `SELECT id FROM kpi_inventory.tb_guia_sri_intento WHERE guia_id=$1 AND clave_acceso=$2
+         ORDER BY inicio DESC LIMIT 1`, [guideId, guide.clave_acceso],
+      );
+      if (latest?.id !== id || current.clave_acceso !== guide.clave_acceso || this.isGuideAuthorized(current)) return current;
+      if (send) current.sri_receipt_response = raw;
+      else current.sri_authorization_response = raw;
+      current.sri_messages = messages;
+      current.sri_estado = state;
+      current.estado_emision = state === 'SIN_REGISTRO' ? 'FIRMADA' : this.resolveEmissionStatus(state);
+      if (auth?.authorizationNumber) current.numero_autorizacion = auth.authorizationNumber;
+      if (auth?.authorizationDate && Number.isFinite(Date.parse(auth.authorizationDate))) {
+        current.fecha_autorizacion = new Date(auth.authorizationDate);
+      }
+      current.updated_by = user;
+      return manager.save(GuiaRemisionElectronica, current);
+    });
+    if (reserved.preflight && saved.sri_estado === 'SIN_REGISTRO' && saved.clave_acceso === guide.clave_acceso) {
+      return this.runSriOperation(guideId, 'authorize', user);
+    }
+    this.emitGuideStatusUpdate(saved, source);
+    if (send && saved.estado_emision === 'RECIBIDA') {
+      this.scheduleGuideStatusTracking(guideId, user, 1);
+      return this.runSriOperation(guideId, 'consult', user);
+    }
+    if (this.isGuidePendingAuthorization(saved)) {
+      this.scheduleGuideStatusTracking(guideId, user, source === 'tracker' ? attempt + 1 : 1);
+    } else this.clearGuideStatusTracking(guideId);
+    return this.toGuideResponse(saved);
   }
 
   async confirmManualAuthorization(
@@ -1626,54 +1668,6 @@ export class GuiaRemisionElectronicaService
       fileName: `${guide.numero_guia || guide.clave_acceso}-${kind}.xml`,
       content: xml,
     };
-  }
-
-  private async sendGuideToSri(
-    guideId: string,
-    manager: EntityManager,
-    userName?: string,
-  ) {
-    const guide = await this.findGuideOrFail(guideId, manager);
-    if (!guide.xml_signed) {
-      throw new BadRequestException(
-        'La guía no tiene XML firmado para enviar al SRI.',
-      );
-    }
-    const receipt = await this.invokeReceiptWs(
-      guide.ambiente,
-      guide.xml_signed,
-    );
-    guide.sri_receipt_response = receipt.raw;
-    guide.sri_messages = receipt.messages;
-    guide.sri_estado = receipt.state || null;
-    guide.estado_emision = this.resolveEmissionStatus(
-      receipt.state || 'RECIBIDA',
-    );
-    guide.updated_by = this.resolveUser(userName);
-    let saved = await manager.save(GuiaRemisionElectronica, guide);
-
-    if (receipt.state === 'RECIBIDA') {
-      const auth = await this.invokeAuthorizationWs(
-        guide.ambiente,
-        guide.clave_acceso,
-      );
-      saved.sri_authorization_response = auth.raw;
-      saved.sri_messages = auth.messages;
-      saved.sri_estado =
-        auth.authorizationState || auth.state || saved.sri_estado;
-      saved.numero_autorizacion =
-        auth.authorizationNumber || saved.numero_autorizacion || null;
-      saved.fecha_autorizacion = auth.authorizationDate
-        ? new Date(auth.authorizationDate)
-        : saved.fecha_autorizacion || null;
-      saved.estado_emision = this.resolveEmissionStatus(
-        auth.authorizationState || auth.state || saved.sri_estado || 'RECIBIDA',
-      );
-      saved.updated_by = this.resolveUser(userName);
-      saved = await manager.save(GuiaRemisionElectronica, saved);
-    }
-
-    return saved;
   }
 
   private async loadGuideContext(
@@ -2265,6 +2259,7 @@ export class GuiaRemisionElectronicaService
   private async findGuideOrFail(guideId: string, manager?: EntityManager) {
     const repo = manager ?? this.dataSource.manager;
     const guide = await repo.findOne(GuiaRemisionElectronica, {
+      ...(manager ? { lock: { mode: 'pessimistic_write' as const } } : {}),
       where: { id: guideId, is_deleted: false },
       select: {
         id: true,
@@ -2358,20 +2353,17 @@ export class GuiaRemisionElectronicaService
   }
 
   private async postSoap(url: string, xmlBody: string) {
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'text/xml; charset=utf-8',
-      },
-      body: xmlBody,
-    });
-    const text = await response.text();
-    if (!response.ok) {
-      throw new BadRequestException(
-        `El SRI devolvió HTTP ${response.status}: ${text.slice(0, 500)}`,
-      );
+    try {
+      const response = await fetch(url, {
+        method: 'POST', headers: { 'Content-Type': 'text/xml; charset=utf-8' },
+        body: xmlBody, signal: AbortSignal.timeout(12000),
+      });
+      if (!response.ok) throw new SriTransportError('HTTP ' + response.status);
+      return await response.text();
+    } catch (error) {
+      if (error instanceof SriTransportError) throw error;
+      throw new SriTransportError(error instanceof Error ? error.name : 'NetworkError');
     }
-    return text;
   }
 
   private getSriWsUrl(ambiente: string, kind: 'receipt' | 'authorization') {
@@ -2486,6 +2478,7 @@ export class GuiaRemisionElectronicaService
       .trim()
       .toUpperCase();
     if (!normalized) return 'GENERADA';
+    if (normalized === 'EN PROCESO' || normalized === 'EN_PROCESO') return 'PENDIENTE';
     if (normalized === 'RECIBIDA') return 'RECIBIDA';
     if (normalized === 'DEVUELTA') return 'DEVUELTA';
     if (normalized === 'AUTORIZADO') return 'AUTORIZADA';
@@ -2522,6 +2515,7 @@ export class GuiaRemisionElectronicaService
       .trim()
       .toUpperCase();
     return (
+      emission === 'SIN_RESPUESTA' || sri === 'SIN_RESPUESTA' ||
       emission === 'RECIBIDA' ||
       sri === 'RECIBIDA' ||
       emission === 'PENDIENTE' ||
@@ -2581,48 +2575,7 @@ export class GuiaRemisionElectronicaService
     this.clearGuideStatusTracking(guideId);
 
     try {
-      const saved = await this.dataSource.transaction(async (manager) => {
-        const guide = await this.findGuideOrFail(guideId, manager);
-        if (
-          this.isGuideAuthorized(guide) ||
-          !this.isGuidePendingAuthorization(guide)
-        ) {
-          return guide;
-        }
-
-        const result = await this.invokeAuthorizationWs(
-          guide.ambiente,
-          guide.clave_acceso,
-        );
-        guide.sri_authorization_response = result.raw;
-        guide.sri_messages = result.messages;
-        guide.sri_estado = result.authorizationState || result.state || null;
-        guide.numero_autorizacion =
-          result.authorizationNumber || guide.numero_autorizacion || null;
-        guide.fecha_autorizacion = result.authorizationDate
-          ? new Date(result.authorizationDate)
-          : guide.fecha_autorizacion || null;
-        guide.estado_emision = this.resolveEmissionStatus(
-          result.authorizationState ||
-            result.state ||
-            guide.sri_estado ||
-            'PENDIENTE',
-        );
-        guide.updated_by = this.resolveUser(updatedBy);
-        return manager.save(GuiaRemisionElectronica, guide);
-      });
-
-      this.emitGuideStatusUpdate(saved, 'tracker');
-
-      if (
-        this.isGuideAuthorized(saved) ||
-        !this.isGuidePendingAuthorization(saved)
-      ) {
-        this.clearGuideStatusTracking(saved.id);
-        return;
-      }
-
-      this.scheduleGuideStatusTracking(saved.id, updatedBy, attempt + 1);
+      await this.runSriOperation(guideId, 'tracker', updatedBy, attempt);
     } catch (error: any) {
       this.logger.warn(
         `No se pudo consultar automáticamente el estado SRI de la guía ${guideId} (intento ${attempt}/${GUIDE_STATUS_TRACK_MAX_ATTEMPTS}): ${

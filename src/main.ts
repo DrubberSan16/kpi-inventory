@@ -57,6 +57,14 @@ async function bootstrap() {
     new MaterialCostVisibilityInterceptor(),
   );
   app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
+  // No se anuncia disponibilidad antes de que Nest inicialice los gateways.
+  let ready = false;
+  app.getHttpAdapter().get(globalPrefix ? `/${globalPrefix}/live/ready` : '/live/ready', (_req, res) => {
+    app.getHttpAdapter().setHeader(res, 'Cache-Control', 'no-store');
+    app.getHttpAdapter().reply(res, undefined, ready ? 204 : 503);
+  });
   await app.listen(port, '127.0.0.1');
+  ready = true;
+  process.once('SIGTERM', () => { ready = false; void app.close(); });
 }
 bootstrap();
