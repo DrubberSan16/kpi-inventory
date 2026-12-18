@@ -63,6 +63,17 @@ async function bootstrap() {
     app.getHttpAdapter().setHeader(res, 'Cache-Control', 'no-store');
     app.getHttpAdapter().reply(res, undefined, ready ? 204 : 503);
   });
+  // Retire only upgraded connections. Socket.IO reconnects to the new instance.
+  if (process.env.KPI_RELEASE_DIR) {
+    const sockets = new Set<import('node:stream').Duplex>();
+    app.getHttpServer().on('upgrade', (_req: unknown, socket: import('node:stream').Duplex) => {
+      sockets.add(socket);
+      socket.once('close', () => sockets.delete(socket));
+    });
+    process.once('SIGUSR2', () => {
+      for (const socket of sockets) socket.destroy();
+    });
+  }
   await app.listen(port, '127.0.0.1');
   ready = true;
   process.once('SIGTERM', () => { ready = false; void app.close(); });

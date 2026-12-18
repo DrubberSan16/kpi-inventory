@@ -1,3 +1,4 @@
+import { jobsEnabled, whenActive } from '../../deployment';
 import {
   BadRequestException,
   ForbiddenException,
@@ -251,23 +252,35 @@ export class KardexService
   private fifoMismatchFirstRun: NodeJS.Timeout | null = null;
   private fifoSweepRunning = false;
 
+  private mismatchJobs = 0;
+
   onModuleInit() {
+    return whenActive(() => this.startTimers(), () => this.fifoSweepRunning || this.mismatchJobs > 0);
+  }
+
+  private runMismatchJob() {
+    if (!jobsEnabled()) return;
+    this.mismatchJobs++;
+    void this.detectFifoMismatches().finally(() => this.mismatchJobs--);
+  }
+
+  private startTimers() {
     // Quien escribe kardex costea en su propia transaccion; este barrido
     // recoge lo que quedo en cola por otro camino (un script SQL, el codigo
     // viejo durante un despliegue) o por un error que ya se corrigio.
     if (process.env.NODE_ENV === 'test') return;
     this.fifoSweepTimer = setInterval(() => {
-      void this.sweepFifoQueue();
+      if (jobsEnabled()) void this.sweepFifoQueue();
     }, 60_000);
     this.fifoSweepTimer.unref?.();
     // Y cada hora (y poco despues de arrancar, porque el arranque ajusta el
     // stock por SQL) busca stock que cambio sin kardex.
     this.fifoMismatchFirstRun = setTimeout(() => {
-      void this.detectFifoMismatches();
+      this.runMismatchJob();
     }, 120_000);
     this.fifoMismatchFirstRun.unref?.();
     this.fifoMismatchTimer = setInterval(() => {
-      void this.detectFifoMismatches();
+      this.runMismatchJob();
     }, 3_600_000);
     this.fifoMismatchTimer.unref?.();
   }
