@@ -39,7 +39,7 @@ export class GuiaRemisionElectronicaGateway implements OnGatewayInit {
         const token = String(client.handshake.auth?.token || '').trim();
         if (!token) throw new Error('missing-token');
         const response = await fetch(
-          'http://127.0.0.1:3015/kpi_security/users/session/validate',
+          (process.env.SECURITY_SERVICE_URL || 'http://127.0.0.1:3015/kpi_security').replace(/\/$/, '') + '/users/session/validate',
           {
             headers: { Authorization: `Bearer ${token}` },
             signal: AbortSignal.timeout(5000),

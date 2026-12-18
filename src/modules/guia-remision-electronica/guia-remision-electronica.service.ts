@@ -1,3 +1,4 @@
+import { jobsEnabled, whenActive } from '../../deployment';
 import {
   BadRequestException,
   ForbiddenException,
@@ -133,8 +134,10 @@ export class GuiaRemisionElectronicaService
     @InjectDataSource() private readonly dataSource: DataSource,
   ) {}
 
+  private trackingJobs = 0;
+
   async onModuleInit() {
-    await this.resumePendingGuideStatusTracking();
+    await whenActive(() => this.resumePendingGuideStatusTracking(), () => this.trackingJobs > 0);
   }
 
   onModuleDestroy() {
@@ -2561,7 +2564,9 @@ export class GuiaRemisionElectronicaService
     if (attempt > GUIDE_STATUS_TRACK_MAX_ATTEMPTS) return;
 
     const timer = setTimeout(() => {
-      void this.runGuideStatusTracking(guideId, updatedBy, attempt);
+      if (!jobsEnabled()) return;
+      this.trackingJobs++;
+      void this.runGuideStatusTracking(guideId, updatedBy, attempt).finally(() => this.trackingJobs--);
     }, GUIDE_STATUS_TRACK_DELAY_MS);
 
     this.guideStatusTrackers.set(guideId, timer);
