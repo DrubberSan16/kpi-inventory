@@ -9,6 +9,7 @@ import {
   Post,
   Query,
   Req,
+  UseGuards,
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { shouldIncludeAnnulledRecords } from '../../common/http/annulled-records.util';
@@ -19,6 +20,7 @@ import {
   UpdateOrdenCompraDto,
 } from './orden-compra.dto';
 import { OrdenCompraService } from './orden-compra.service';
+import { OrdenCompraBorradorGuard, type DraftRequest } from './orden-compra-borrador.guard';
 
 function getRequestActor(req?: any) {
   return {
@@ -76,15 +78,21 @@ export class OrdenCompraController {
   }
 
   @Post()
+  @UseGuards(OrdenCompraBorradorGuard)
   @ApiOperation({ summary: 'Crear orden de compra' })
-  create(@Body() payload: CreateOrdenCompraDto) {
-    return this.service.create(payload);
+  create(@Body() payload: CreateOrdenCompraDto, @Req() req: DraftRequest) {
+    return this.service.create(payload, req.draftOwner);
   }
 
   @Patch(':id')
+  @UseGuards(OrdenCompraBorradorGuard)
   @ApiOperation({ summary: 'Actualizar orden de compra' })
-  update(@Param('id') id: string, @Body() payload: UpdateOrdenCompraDto) {
-    return this.service.update(id, payload);
+  update(
+    @Param('id') id: string,
+    @Body() payload: UpdateOrdenCompraDto,
+    @Req() req: DraftRequest,
+  ) {
+    return this.service.update(id, payload, req.draftOwner);
   }
 
   @Patch(':id/anular')

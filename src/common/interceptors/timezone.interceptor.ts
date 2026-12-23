@@ -3,6 +3,7 @@ import {
   ExecutionContext,
   Injectable,
   NestInterceptor,
+  SetMetadata,
 } from '@nestjs/common';
 import { Observable } from 'rxjs';
 import { map } from 'rxjs/operators';
@@ -69,9 +70,14 @@ function transformDatesToEC(value: any): any {
   return value;
 }
 
+// Los formularios incompletos deben conservar incluso texto con aspecto de fecha.
+const PRESERVE_FORM = Symbol('preserve-form');
+export const PreserveForm = () => SetMetadata(PRESERVE_FORM, true);
+
 @Injectable()
 export class TimezoneInterceptor implements NestInterceptor {
-  intercept(_context: ExecutionContext, next: CallHandler): Observable<any> {
+  intercept(context: ExecutionContext, next: CallHandler): Observable<any> {
+    if (Reflect.getMetadata(PRESERVE_FORM, context.getClass())) return next.handle();
     return next.handle().pipe(map((data) => transformDatesToEC(data)));
   }
 }

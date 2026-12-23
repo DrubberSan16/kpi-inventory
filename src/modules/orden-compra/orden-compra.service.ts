@@ -37,6 +37,8 @@ import { isAdministrativeManagementRoleName } from '../../common/utils/administr
 import { parseLocalDateInput } from '../../common/utils/local-date.util';
 import { buildAnnulmentInfo } from '../../common/http/annulled-records.util';
 import { buildSecurityServiceHeaders } from '../../common/http/internal-service.util';
+import type { DraftOwner } from './orden-compra-borrador.guard';
+import { assertDraftWarehouse, consumeDraft } from './orden-compra-borrador.service';
 
 type Totals = {
   subtotal: number;
@@ -331,10 +333,11 @@ export class OrdenCompraService {
       throw new NotFoundException('La orden de compra no existe.');
     }
     const [hydrated] = await this.hydrateOrders([order], true);
-    return hydrated;
+    // El interceptor de fechas redondea a segundos. La versión conserva milisegundos.
+    return { ...hydrated, draftVersion: String(order.updated_at.getTime()) };
   }
 
-  async create(dto: CreateOrdenCompraDto) {
+  async create(dto: CreateOrdenCompraDto, owner?: DraftOwner) {
     const traceId = randomUUID();
     const createdBy = this.resolveUserName(dto);
     this.queueTransactionLog({
@@ -345,7 +348,8 @@ export class OrdenCompraService {
     });
     try {
       const result = await this.dataSource.transaction(async (manager) => {
-        return this.saveOrder(manager, dto, undefined, traceId);
+        if (dto.borrador) await consumeDraft(manager, owner, dto.borrador);
+        return this.saveOrder(manager, dto, undefined, traceId, owner);
       });
       this.queueTransactionLog({
         traceId,
@@ -369,7 +373,7 @@ export class OrdenCompraService {
     }
   }
 
-  async update(id: string, dto: UpdateOrdenCompraDto) {
+  async update(id: string, dto: UpdateOrdenCompraDto, owner?: DraftOwner) {
     const traceId = randomUUID();
     const createdBy = this.resolveUserName(dto);
     this.queueTransactionLog({
@@ -389,6 +393,14 @@ export class OrdenCompraService {
         });
         if (!current) {
           throw new NotFoundException('La orden de compra no existe.');
+        }
+        if (dto.borrador) {
+          if (!owner || !current.bodega_destino_id) throw new ForbiddenException();
+          const warehouse = await manager.findOne(Bodega, {
+            where: { id: current.bodega_destino_id, is_deleted: false },
+          });
+          assertDraftWarehouse(owner, warehouse?.sucursal_id);
+          await consumeDraft(manager, owner, dto.borrador, current);
         }
         if (
           String(current.estado || '')
@@ -439,7 +451,7 @@ export class OrdenCompraService {
           await manager.save(OrdenCompraDet, details);
         }
 
-        return this.saveOrder(manager, dto, current, traceId);
+        return this.saveOrder(manager, dto, current, traceId, owner);
       });
       this.queueTransactionLog({
         traceId,
@@ -642,6 +654,7 @@ export class OrdenCompraService {
     dto: CreateOrdenCompraDto,
     current?: OrdenCompra,
     traceId?: string,
+    owner?: DraftOwner,
   ) {
     const userName = this.resolveUserName(dto);
     const details = Array.isArray(dto.detalles) ? dto.detalles : [];
@@ -667,6 +680,7 @@ export class OrdenCompraService {
     if (!warehouse) {
       throw new BadRequestException('La bodega seleccionada no existe.');
     }
+    if (owner) assertDraftWarehouse(owner, warehouse.sucursal_id);
 
     const supplier = dto.proveedor_id
       ? await manager.findOne(Tercero, {
@@ -702,6 +716,8 @@ export class OrdenCompraService {
 
     if (current) {
       entity.codigo = this.toText(dto.codigo) || entity.codigo;
+      // La cabecera debe cambiar de versión incluso si solo cambiaron líneas.
+      entity.updated_at = new Date(Math.max(Date.now(), current.updated_at.getTime() + 1));
     }
     // Leida con `new Date()`, la fecha elegida quedaba a las 19:00 del dia
     // anterior; y como al editar el formulario recarga ese dia ya corrido,
