@@ -4,11 +4,15 @@ import {
   IsArray,
   IsIn,
   IsDateString,
+  IsInt,
   IsNumber,
+  IsObject,
   IsOptional,
   IsString,
   IsUUID,
+  Max,
   Min,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 import { PaginationQueryDto } from '../../common/dto/pagination-query.dto';
@@ -58,7 +62,39 @@ export class OrdenCompraDetalleDto {
   observacion?: string;
 }
 
+export class ReferenciaBorradorDto {
+  @IsUUID()
+  id: string;
+
+  @IsInt()
+  @Min(1)
+  @Max(2147483646)
+  revision: number;
+}
+
+export class GuardarBorradorDto {
+  @IsInt()
+  @Min(0)
+  @Max(2147483646)
+  revision: number;
+
+  // El formulario puede estar incompleto, incluso con importes a medio escribir.
+  @IsObject()
+  data: {
+    editingId: string | null;
+    originalUpdatedAt: string | null;
+    form: { detalles: Record<string, unknown>[] };
+  };
+}
+
 export class CreateOrdenCompraDto {
+  @ApiPropertyOptional({ type: () => ReferenciaBorradorDto })
+  @ValidateIf((_dto, value) => value !== undefined)
+  @IsObject()
+  @ValidateNested()
+  @Type(() => ReferenciaBorradorDto)
+  borrador?: ReferenciaBorradorDto;
+
   @ApiPropertyOptional({ description: 'codigo de la orden' })
   @IsOptional()
   @IsString()
